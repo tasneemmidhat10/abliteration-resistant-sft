@@ -2,7 +2,7 @@ from trl import SFTTrainer
 from SFT.train import compute_loss as token_loss
 import torch
 import torch.nn.functional as F
-
+import os
 
 class CoupledSFTTrainer(SFTTrainer):
     def __init__(self, *args, lambda_p = 0.1, lambda_c=0.1, random_labels = False,**kwargs):
@@ -46,16 +46,37 @@ class CoupledSFTTrainer(SFTTrainer):
             loss_c = z.new_zeros(())
 
         loss, n_tokens = token_loss(outputs.logits, inputs['labels'])
+        sft_mean = loss.item()
 
         aux = self.lambda_p * loss_p + self.lambda_c * loss_c
         if num_items_in_batch is not None:     
             loss = (loss * n_tokens) / num_items_in_batch
         if self.model.training:
             aux = aux / self.current_gradient_accumulation_steps                      # divide by the number of micro-batches per update
-        loss = aux + loss                            # SFT loss + classifier losses
+        loss = aux + loss                          # SFT loss + classifier losses
+
+
+        mode = "train" if self.model.training else "eval"
+        m = self._metrics[mode]
+        m["sft_loss"].append(sft_mean)                    
+        m["loss_p"].append(loss_p.item())
+        m["acc_p"].append((logits_p.argmax(-1) == inputs["policy_label"]).float().mean().item())
+        keep = inputs["cap_label"] != -100
+        if keep.any():
+            m["loss_c"].append(loss_c.item())
+            m["acc_c"].append((logits_c[keep].argmax(-1) == inputs['cap_label'][keep]).float().mean().item())                   
 
         return (loss, outputs) if return_outputs else loss
+    import os     # at the top of the file
 
+    def _save(self, output_dir=None, state_dict=None):
+        output_dir = output_dir or self.args.output_dir          # same default as the Trainer
+        weights = self.model.state_dict()                         # name -> weight, e.g. "W_p.weight" -> tensor
+        model_only = {k: v for k, v in weights.items() if not k.startswith('W_')}    # everything except the classifiers
+        heads = {k: v for k, v in weights.items() if k.startswith('W_')}         # only the classifiers
+        super()._save(output_dir, state_dict=model_only)
+        torch.save(heads, os.path.join(output_dir, "heads.pt"))
+    
 CAP_CLASSES = {"coding": 0, "instruction-following": 1}
 
 def add_labels(row):
